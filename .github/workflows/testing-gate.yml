@@ -1,0 +1,183 @@
+name: Testing Gate
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Service naam (voor image en deployment)"
+        required: true
+        type: string
+      namespace:
+        description: "K8s namespace voor testing (default: testing)"
+        required: false
+        type: string
+        default: "testing"
+      image-tag:
+        description: "Docker image tag (default: testing)"
+        required: false
+        type: string
+        default: "testing"
+      k8s-config-context:
+        description: "K8s context naam"
+        required: false
+        type: string
+        default: "live-cluster"
+      kubeconfig-secret:
+        description: "Secret naam met kubeconfig"
+        required: false
+        type: string
+        default: "KUBECONFIG"
+      health-check-retries:
+        description: "Aantal retries voor health check (default: 30)"
+        required: false
+        type: string
+        default: "30"
+
+jobs:
+  build-image:
+    name: Build Docker Image
+    runs-on: [self-hosted, linux, backend1]
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        id: build
+        run: |
+          IMAGE="ghcr.io/mdbsolutions/${{ inputs.service-name }}:${{ inputs.image-tag }}"
+          docker buildx build \
+            -t "$IMAGE" \
+            --push \
+            .
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+  deploy-testing:
+    name: Deploy to Testing Namespace
+    needs: build-image
+    runs-on: [self-hosted, linux, backend1]
+    outputs:
+      pod-name: ${{ steps.wait-pod.outputs.pod-name }}
+    steps:
+      - name: Setup kubeconfig
+        env:
+          KUBECONFIG_B64: ${{ secrets[inputs.kubeconfig-secret] }}
+        run: |
+          mkdir -p $HOME/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Update deployment image
+        run: |
+          kubectl set image deployment/${{ inputs.service-name }} \
+            ${{ inputs.service-name }}=${{ needs.build-image.outputs.image }} \
+            -n ${{ inputs.namespace }} \
+            --context ${{ inputs.k8s-config-context }}
+
+      - name: Wait for pod ready
+        id: wait-pod
+        timeout-minutes: 5
+        run: |
+          # Wait for new pod to appear
+          for i in $(seq 1 30); do
+            PODS=$(kubectl get pods -n ${{ inputs.namespace }} \
+              -l app=${{ inputs.service-name }} \
+              -o jsonpath='{.items[0].metadata.name}' \
+              --context ${{ inputs.k8s-config-context }})
+
+            if [ ! -z "$PODS" ]; then
+              echo "Pod found: $PODS"
+              echo "pod-name=$PODS" >> $GITHUB_OUTPUT
+              break
+            fi
+
+            echo "Waiting for pod... ($i/30)"
+            sleep 2
+          done
+
+          # Wait for pod to be ready
+          POD_NAME=$(cat $GITHUB_OUTPUT | grep pod-name | cut -d'=' -f2)
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --context ${{ inputs.k8s-config-context }} \
+            --timeout=5m
+
+  smoke-tests:
+    name: Run Smoke Tests
+    needs: [build-image, deploy-testing]
+    runs-on: [self-hosted, linux, backend1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MdBSolutions/ci-workflows
+
+      - name: Setup kubeconfig
+        env:
+          KUBECONFIG_B64: ${{ secrets[inputs.kubeconfig-secret] }}
+        run: |
+          mkdir -p $HOME/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Run smoke tests
+        run: |
+          bash scripts/smoke-tests.sh \
+            ${{ inputs.namespace }} \
+            ${{ needs.deploy-testing.outputs.pod-name }} \
+            ${{ inputs.service-name }} \
+            ${{ inputs.k8s-config-context }}
+
+  logs-check:
+    name: Check Pod Logs
+    needs: [deploy-testing, smoke-tests]
+    if: always()
+    runs-on: [self-hosted, linux, backend1]
+    steps:
+      - name: Setup kubeconfig
+        env:
+          KUBECONFIG_B64: ${{ secrets[inputs.kubeconfig-secret] }}
+        run: |
+          mkdir -p $HOME/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Check for ERROR logs
+        run: |
+          POD_NAME="${{ needs.deploy-testing.outputs.pod-name }}"
+          ERRORS=$(kubectl logs "$POD_NAME" \
+            -n ${{ inputs.namespace }} \
+            --context ${{ inputs.k8s-config-context }} \
+            --tail=100 | grep -i ERROR || true)
+
+          if [ ! -z "$ERRORS" ]; then
+            echo "ERROR logs found:"
+            echo "$ERRORS"
+            exit 1
+          fi
+
+          echo "No ERROR logs found in last 100 lines"
+
+  auto-merge:
+    name: Auto-merge to Main
+    needs: [build-image, deploy-testing, smoke-tests, logs-check]
+    if: success()
+    runs-on: [self-hosted, linux, backend1]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+
+      - name: Merge testing to main
+        run: |
+          gh pr create \
+            --base main \
+            --head ${{ github.ref_name }} \
+            --title "Merge ${{ github.ref_name }} to main (testing gate passed)" \
+            --body "Testing gate automation: all smoke tests passed" \
+            --auto \
+            --merge-method squash || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
