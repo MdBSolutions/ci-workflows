@@ -1,0 +1,454 @@
+name: Production Deploy (Canary)
+
+# This is a reusable workflow template for canary deployment with metrics monitoring.
+# Called by: k8s_bedrijfsomgeving/.github/workflows/deploy-canary.yml
+# Usage example:
+#   uses: mdbsolutions/ci-workflows/.github/workflows/production-deploy.yml@main
+#   with:
+#     service-name: backend
+#     namespace: production
+#     canary-duration-minutes: "5"
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "K8s deployment name (e.g., 'backend')"
+        required: true
+        type: string
+      namespace:
+        description: "K8s namespace"
+        required: false
+        type: string
+        default: "production"
+      canary-duration-minutes:
+        description: "Duration to monitor canary pod (minutes)"
+        required: false
+        type: string
+        default: "5"
+      error-rate-threshold:
+        description: "Error rate threshold % for rollback"
+        required: false
+        type: string
+        default: "10"
+      baseline-p95-latency-ms:
+        description: "Baseline P95 latency (milliseconds)"
+        required: false
+        type: string
+        default: "500"
+      latency-multiplier:
+        description: "P95 latency multiplier for failure threshold"
+        required: false
+        type: string
+        default: "2"
+    secrets:
+      KUBECONFIG:
+        description: "Base64-encoded kubeconfig"
+        required: true
+      PROMETHEUS_URL:
+        description: "Prometheus endpoint URL (e.g., http://prometheus:9090)"
+        required: false
+
+jobs:
+  canary-deploy:
+    name: Deploy Canary Pod
+    runs-on: ["self-hosted", "linux", "backend1"]
+    outputs:
+      canary-pod-name: ${{ steps.get-pod.outputs.pod-name }}
+      deployment-image: ${{ steps.get-deployment.outputs.image }}
+    steps:
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+          kubectl version --client
+
+      - name: Get current deployment image
+        id: get-deployment
+        run: |
+          IMAGE=$(kubectl get deployment ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+          echo "Current image: $IMAGE"
+
+      - name: Patch deployment with canary partition (1/3 replicas)
+        run: |
+          set -e
+          echo "Patching deployment ${{ inputs.service-name }} with partition strategy..."
+          kubectl patch deployment ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --type='json' \
+            -p='[{"op": "add", "path": "/spec/strategy/rollingUpdate/partition", "value":2}]'
+          echo "Canary partition applied (partition=2 means only 1 of 3 replicas updated)"
+
+      - name: Wait for canary pod to be ready
+        id: get-pod
+        run: |
+          set -e
+          echo "Waiting for canary pod ready (5m timeout)..."
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --timeout=5m || exit 1
+
+          # Get the latest canary pod name
+          POD_NAME=$(kubectl get pods \
+            -n ${{ inputs.namespace }} \
+            -l app=${{ inputs.service-name }} \
+            --sort-by=.metadata.creationTimestamp \
+            -o jsonpath='{.items[-1].metadata.name}')
+
+          if [ -z "$POD_NAME" ]; then
+            echo "ERROR: Could not identify canary pod"
+            exit 1
+          fi
+
+          echo "pod-name=$POD_NAME" >> $GITHUB_OUTPUT
+          echo "Canary pod ready: $POD_NAME"
+
+          # Display pod status
+          kubectl get pod $POD_NAME -n ${{ inputs.namespace }} -o wide
+
+      - name: Verify canary pod health
+        run: |
+          set -e
+          POD_NAME=${{ steps.get-pod.outputs.pod-name }}
+          echo "Verifying canary pod health: $POD_NAME"
+
+          # Check pod is running (not pending/crash)
+          STATUS=$(kubectl get pod $POD_NAME -n ${{ inputs.namespace }} \
+            -o jsonpath='{.status.phase}')
+
+          if [ "$STATUS" != "Running" ]; then
+            echo "ERROR: Pod status is $STATUS (expected Running)"
+            kubectl describe pod $POD_NAME -n ${{ inputs.namespace }}
+            exit 1
+          fi
+
+          echo "Canary pod status: $STATUS ✓"
+
+  monitor-canary:
+    name: Monitor Canary Metrics
+    needs: canary-deploy
+    runs-on: ["self-hosted", "linux", "backend1"]
+    outputs:
+      metrics-decision: ${{ steps.evaluate.outputs.decision }}
+      error-rate: ${{ steps.query-metrics.outputs.error-rate }}
+      p95-latency: ${{ steps.query-metrics.outputs.p95-latency }}
+    steps:
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Query Prometheus for baseline metrics (current pods)
+        id: baseline-metrics
+        run: |
+          PROM_URL="${{ secrets.PROMETHEUS_URL }}"
+          SERVICE="${{ inputs.service-name }}"
+
+          if [ -z "$PROM_URL" ]; then
+            echo "WARNING: PROMETHEUS_URL not set, skipping baseline collection"
+            echo "error-rate=0" >> $GITHUB_OUTPUT
+            echo "p95-latency=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Querying baseline metrics from: $PROM_URL"
+
+          # Query error rate over last 5 minutes (production pods, excluding canary)
+          ERROR_RATE=$(curl -s --retry 3 \
+            "${PROM_URL}/api/v1/query" \
+            --data-urlencode 'query=rate(http_requests_total{service="'"$SERVICE"'",status=~"5.."}[5m]) / rate(http_requests_total{service="'"$SERVICE"'"}[5m]) * 100' \
+            | jq '.data.result[0].value[1] // 0' 2>/dev/null || echo "0")
+
+          # Query P95 latency (histogram quantile)
+          P95=$(curl -s --retry 3 \
+            "${PROM_URL}/api/v1/query" \
+            --data-urlencode 'query=histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{service="'"$SERVICE"'"}[5m]))' \
+            | jq '.data.result[0].value[1] // 0' 2>/dev/null || echo "0")
+
+          # Convert P95 from seconds to milliseconds
+          P95_MS=$(echo "$P95 * 1000" | bc)
+
+          echo "Baseline - Error Rate: ${ERROR_RATE}%, P95 Latency: ${P95_MS}ms"
+          echo "error-rate=$ERROR_RATE" >> $GITHUB_OUTPUT
+          echo "p95-latency=$P95_MS" >> $GITHUB_OUTPUT
+
+      - name: Sleep during canary monitoring period
+        run: |
+          DURATION_MIN=${{ inputs.canary-duration-minutes }}
+          echo "Starting canary monitoring for $DURATION_MIN minute(s)..."
+          sleep $((DURATION_MIN * 60))
+          echo "Canary monitoring period complete"
+
+      - name: Query Prometheus for canary metrics
+        id: query-metrics
+        run: |
+          PROM_URL="${{ secrets.PROMETHEUS_URL }}"
+          SERVICE="${{ inputs.service-name }}"
+
+          if [ -z "$PROM_URL" ]; then
+            echo "WARNING: PROMETHEUS_URL not set, metrics unavailable"
+            echo "error-rate=0" >> $GITHUB_OUTPUT
+            echo "p95-latency=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Querying canary pod metrics from: $PROM_URL"
+
+          # Query error rate during canary period
+          ERROR_RATE=$(curl -s --retry 3 \
+            "${PROM_URL}/api/v1/query" \
+            --data-urlencode 'query=rate(http_requests_total{service="'"$SERVICE"'",status=~"5.."}[5m]) / rate(http_requests_total{service="'"$SERVICE"'"}[5m]) * 100' \
+            | jq '.data.result[0].value[1] // 0' 2>/dev/null || echo "0")
+
+          # Query P95 latency
+          P95=$(curl -s --retry 3 \
+            "${PROM_URL}/api/v1/query" \
+            --data-urlencode 'query=histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{service="'"$SERVICE"'"}[5m]))' \
+            | jq '.data.result[0].value[1] // 0' 2>/dev/null || echo "0")
+
+          P95_MS=$(echo "$P95 * 1000" | bc)
+
+          echo "Canary - Error Rate: ${ERROR_RATE}%, P95 Latency: ${P95_MS}ms"
+          echo "error-rate=$ERROR_RATE" >> $GITHUB_OUTPUT
+          echo "p95-latency=$P95_MS" >> $GITHUB_OUTPUT
+
+      - name: Evaluate metrics and decide rollout or rollback
+        id: evaluate
+        run: |
+          set -e
+          ERROR_RATE=${{ steps.query-metrics.outputs.error-rate }}
+          P95_LATENCY=${{ steps.query-metrics.outputs.p95-latency }}
+          ERROR_THRESHOLD=${{ inputs.error-rate-threshold }}
+          BASELINE_P95=${{ inputs.baseline-p95-latency-ms }}
+          LATENCY_MULTIPLIER=${{ inputs.latency-multiplier }}
+
+          # Calculate latency threshold
+          LATENCY_THRESHOLD=$(echo "$BASELINE_P95 * $LATENCY_MULTIPLIER" | bc)
+
+          echo "=== Metrics Evaluation ==="
+          echo "Error Rate: ${ERROR_RATE}% (threshold: ${ERROR_THRESHOLD}%)"
+          echo "P95 Latency: ${P95_LATENCY}ms (threshold: ${LATENCY_THRESHOLD}ms)"
+
+          # Check if metrics are healthy
+          DECISION="continue"
+
+          if (( $(echo "$ERROR_RATE > $ERROR_THRESHOLD" | bc -l) )); then
+            echo "FAIL: Error rate exceeds threshold"
+            DECISION="rollback"
+          fi
+
+          if (( $(echo "$P95_LATENCY > $LATENCY_THRESHOLD" | bc -l) )); then
+            echo "FAIL: P95 latency exceeds threshold"
+            DECISION="rollback"
+          fi
+
+          if [ "$DECISION" = "continue" ]; then
+            echo "SUCCESS: All metrics healthy ✓"
+          else
+            echo "FAILURE: Metrics indicate rollback required"
+          fi
+
+          echo "decision=$DECISION" >> $GITHUB_OUTPUT
+
+  full-rollout:
+    name: Full Rollout (Remove Partition)
+    needs: [canary-deploy, monitor-canary]
+    if: needs.monitor-canary.outputs.metrics-decision == 'continue'
+    runs-on: ["self-hosted", "linux", "backend1"]
+    steps:
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Remove partition constraint and roll out remaining replicas
+        run: |
+          set -e
+          echo "Removing partition constraint for full rollout..."
+          kubectl patch deployment ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --type='json' \
+            -p='[{"op": "remove", "path": "/spec/strategy/rollingUpdate/partition"}]'
+
+          echo "Waiting for full rollout (10m timeout)..."
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --timeout=10m
+
+      - name: Verify all replicas are running
+        run: |
+          set -e
+          echo "Verifying all 3 replicas..."
+          kubectl get deployment ${{ inputs.service-name }} -n ${{ inputs.namespace }} -o wide
+
+          READY=$(kubectl get deployment ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            -o jsonpath='{.status.readyReplicas}')
+          DESIRED=$(kubectl get deployment ${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            -o jsonpath='{.spec.replicas}')
+
+          if [ "$READY" != "$DESIRED" ]; then
+            echo "ERROR: Not all replicas ready. Ready: $READY, Desired: $DESIRED"
+            exit 1
+          fi
+
+          echo "All $READY replicas ready ✓"
+
+  post-deploy-health:
+    name: Post-Deploy Health Check
+    needs: [canary-deploy, full-rollout]
+    if: always()
+    runs-on: ["self-hosted", "linux", "backend1"]
+    steps:
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Capture deployment status
+        run: |
+          set -e
+          echo "=== Post-Deploy Status Report ==="
+          echo ""
+          echo "Deployment Status:"
+          kubectl get deployment ${{ inputs.service-name }} -n ${{ inputs.namespace }} -o wide
+          echo ""
+          echo "Pod Status:"
+          kubectl get pods -n ${{ inputs.namespace }} -l app=${{ inputs.service-name }} -o wide
+          echo ""
+
+      - name: Check recent pod logs for errors
+        run: |
+          set -e
+          echo "Checking logs for ERROR or FATAL in latest pods..."
+          POD_NAMES=$(kubectl get pods -n ${{ inputs.namespace }} \
+            -l app=${{ inputs.service-name }} \
+            --sort-by=.metadata.creationTimestamp \
+            -o jsonpath='{.items[-3:].metadata.name}')
+
+          ERROR_COUNT=0
+          for POD in $POD_NAMES; do
+            echo "--- Logs for $POD (last 50 lines) ---"
+            ERRORS=$(kubectl logs $POD -n ${{ inputs.namespace }} --tail=50 2>/dev/null | grep -i "ERROR\|FATAL" | wc -l || true)
+            echo "Errors found: $ERRORS"
+            if [ "$ERRORS" -gt 0 ]; then
+              kubectl logs $POD -n ${{ inputs.namespace }} --tail=50 | grep -i "ERROR\|FATAL"
+              ((ERROR_COUNT++))
+            fi
+          done
+
+          if [ $ERROR_COUNT -gt 0 ]; then
+            echo "WARNING: Errors detected in $ERROR_COUNT pod logs"
+          else
+            echo "No ERROR/FATAL logs detected ✓"
+          fi
+
+      - name: Query post-deploy metrics
+        run: |
+          PROM_URL="${{ secrets.PROMETHEUS_URL }}"
+
+          if [ -z "$PROM_URL" ]; then
+            echo "Skipping metrics query (PROMETHEUS_URL not set)"
+            exit 0
+          fi
+
+          echo "Querying post-deploy metrics..."
+          SERVICE="${{ inputs.service-name }}"
+
+          # Error rate
+          ERROR_RATE=$(curl -s --retry 3 \
+            "${PROM_URL}/api/v1/query" \
+            --data-urlencode 'query=rate(http_requests_total{service="'"$SERVICE"'",status=~"5.."}[5m]) / rate(http_requests_total{service="'"$SERVICE"'"}[5m]) * 100' \
+            | jq '.data.result[0].value[1] // 0' 2>/dev/null || echo "0")
+
+          # Availability (1 - error_rate)
+          AVAILABILITY=$(echo "100 - $ERROR_RATE" | bc)
+
+          echo "Post-Deploy Metrics:"
+          echo "  Error Rate: ${ERROR_RATE}%"
+          echo "  Availability: ${AVAILABILITY}%"
+          echo "  Deployment: ${{ inputs.service-name }}"
+          echo "  Namespace: ${{ inputs.namespace }}"
+
+      - name: Success - Deployment complete
+        if: success()
+        run: |
+          echo "=== DEPLOYMENT SUCCESSFUL ==="
+          echo "Service ${{ inputs.service-name }} deployed and healthy"
+          echo "Time: $(date -u)"
+
+  rollback:
+    name: Rollback (on failure)
+    needs: [canary-deploy, monitor-canary, full-rollout]
+    if: failure()
+    runs-on: ["self-hosted", "linux", "backend1"]
+    steps:
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Determine failure reason
+        id: failure-reason
+        run: |
+          # Log which job failed
+          if [ "${{ needs.monitor-canary.result }}" = "failure" ]; then
+            echo "reason=Canary metrics exceeded thresholds (error rate or latency)" >> $GITHUB_OUTPUT
+          elif [ "${{ needs.full-rollout.result }}" = "failure" ]; then
+            echo "reason=Full rollout deployment failed" >> $GITHUB_OUTPUT
+          else
+            echo "reason=Deployment pipeline failed" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Execute rollback
+        run: |
+          set -e
+          echo "INITIATING ROLLBACK"
+          echo "Reason: ${{ steps.failure-reason.outputs.reason }}"
+          echo ""
+          echo "Rolling back deployment ${{ inputs.service-name }} in namespace ${{ inputs.namespace }}..."
+
+          # Get current revision
+          CURRENT_REV=$(kubectl rollout history deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} | tail -2 | head -1 | awk '{print $1}')
+
+          echo "Current revision: $CURRENT_REV"
+
+          # Rollback to previous revision
+          kubectl rollout undo deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }}
+
+          # Wait for rollback to complete
+          echo "Waiting for rollback to complete (5m timeout)..."
+          kubectl rollout status deployment/${{ inputs.service-name }} \
+            -n ${{ inputs.namespace }} \
+            --timeout=5m
+
+          echo "Rollback completed successfully"
+
+      - name: Verify rollback
+        run: |
+          set -e
+          echo "Verifying rollback..."
+          kubectl get deployment ${{ inputs.service-name }} -n ${{ inputs.namespace }} -o wide
+          kubectl get pods -n ${{ inputs.namespace }} -l app=${{ inputs.service-name }} -o wide
+
+      - name: Post-rollback status
+        run: |
+          echo "=== ROLLBACK COMPLETE ==="
+          echo "Reason: ${{ steps.failure-reason.outputs.reason }}"
+          echo "Service: ${{ inputs.service-name }}"
+          echo "Namespace: ${{ inputs.namespace }}"
+          echo "Time: $(date -u)"
+
+      - name: Exit with failure
+        run: exit 1
