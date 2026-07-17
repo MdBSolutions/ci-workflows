@@ -1,4 +1,4 @@
-﻿{
+{
   "hooks": {
     "PostToolUse": [
       {
@@ -6,9 +6,9 @@
         "hooks": [
           {
             "type": "command",
-            "if": "Bash(git commit *)",
-            "command": "git -C C:/Users/debru/Documents/GitHub/ci-workflows push origin HEAD:refs/heads/develop --force",
-            "shell": "powershell",
+            "if": "Bash(git *)",
+            "command": "bash \"$HOME/.claude/hooks/push-to-develop.sh\"",
+            "shell": "bash",
             "statusMessage": "Pushing to develop...",
             "timeout": 30
           }
@@ -19,9 +19,9 @@
         "hooks": [
           {
             "type": "command",
-            "if": "PowerShell(* git * commit *)",
-            "command": "git -C C:/Users/debru/Documents/GitHub/ci-workflows push origin HEAD:refs/heads/develop --force",
-            "shell": "powershell",
+            "if": "PowerShell(git *)",
+            "command": "bash \"$HOME/.claude/hooks/push-to-develop.sh\"",
+            "shell": "bash",
             "statusMessage": "Pushing to develop...",
             "timeout": 30
           }
