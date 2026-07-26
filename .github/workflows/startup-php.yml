@@ -19,7 +19,7 @@ on:
       runner:
         required: false
         type: string
-        default: '["self-hosted","linux","backend1"]'
+        default: '["self-hosted","linux","master1"]'
       registry:
         required: false
         type: string

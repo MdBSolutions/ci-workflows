@@ -9,10 +9,10 @@ on:
         type: string
         default: "deploy.yml"
       runner:
-        description: "GitHub Actions runner als JSON array, bijv. '[\"self-hosted\",\"linux\",\"backend1\"]'"
+        description: "GitHub Actions runner als JSON array, bijv. '[\"self-hosted\",\"linux\",\"master1\"]'"
         required: false
         type: string
-        default: '["self-hosted","linux","backend1"]'
+        default: '["self-hosted","linux","master1"]'
       vault-addr:
         description: "Vault adres"
         required: false

@@ -15,7 +15,7 @@ on:
 
 jobs:
   migrate:
-    runs-on: [self-hosted, linux, backend1]
+    runs-on: [self-hosted, linux, master1]
     steps:
       - name: Run migrations
         run: |

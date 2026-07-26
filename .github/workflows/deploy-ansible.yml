@@ -12,7 +12,7 @@ on:
         description: "Runner als JSON array"
         required: false
         type: string
-        default: '["self-hosted","linux","backend1"]'
+        default: '["self-hosted","linux","master1"]'
       vault-addr:
         description: "Vault adres"
         required: false
