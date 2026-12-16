@@ -35,7 +35,6 @@ Docker-images, deployments en releases.
   docker-deploy.yml      # Docker build + deploy via platform Ansible
   security-scan.yml      # Trivy security scan
   deploy.yml             # Deployment via Platform API
-  migrate.yml            # Database migraties uitvoeren via db_migrations service
   release.yml            # Semantic versioning + release
 ```
 
